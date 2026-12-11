@@ -29,6 +29,10 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.plugin.java.JavaPlugin;
+import io.papermc.paper.world.WorldClocks;
+
+import java.util.HashSet;
+import org.bukkit.OfflinePlayer;
 
 public final class Connec extends JavaPlugin implements Listener {
 
@@ -97,6 +101,8 @@ public final class Connec extends JavaPlugin implements Listener {
                 .toList();
         String motd = legacy.serialize(getServer().motd());
 
+        long days = getServer().getWorlds().getFirst().getFullTime(WorldClocks.OVERWORLD) / 24000L;
+
         StringBuilder skins = new StringBuilder();
         if (includeSkins) {
             for (Player player : getServer().getOnlinePlayers()) {
@@ -116,6 +122,7 @@ public final class Connec extends JavaPlugin implements Listener {
         String json = "{"
                 + "\"motd\":" + quote(motd) + ","
                 + "\"version\":" + quote(getServer().getMinecraftVersion()) + ","
+                + "\"days\":" + days + ","
                 + "\"max\":" + getServer().getMaxPlayers() + ","
                 + "\"skins\":{" + skins + "},"
                 + "\"players\":[" + String.join(",", players) + "]"
@@ -131,7 +138,17 @@ public final class Connec extends JavaPlugin implements Listener {
         }
         // Save the player files first. Then the files hold the newest values.
         getServer().savePlayers();
-        getServer().getScheduler().runTaskLaterAsynchronously(this, () -> pushStats(dir), 40L);
+        // Read the whitelist on the main thread. The async task only reads this copy.
+        Set<UUID> allowed = new HashSet<>();
+        for (OfflinePlayer player : getServer().getWhitelistedPlayers()) {
+            allowed.add(player.getUniqueId());
+        }
+        for (OfflinePlayer player : getServer().getOperators()) {
+            allowed.add(player.getUniqueId());
+        }
+        boolean enforced = getServer().hasWhitelist();
+        getServer().getScheduler().runTaskLaterAsynchronously(
+                this, () -> pushStats(dir, allowed, enforced), 40L);
     }
 
     private Path findStatsDir() {
@@ -147,7 +164,7 @@ public final class Connec extends JavaPlugin implements Listener {
         return null;
     }
 
-    private void pushStats(Path dir) {
+    private void pushStats(Path dir, Set<UUID> allowed, boolean enforced) {
         List<String> batch = new ArrayList<>();
         try (Stream<Path> files = Files.list(dir)) {
             for (Path file : files.toList()) {
@@ -162,8 +179,10 @@ public final class Connec extends JavaPlugin implements Listener {
                     if (name == null) {
                         name = id.substring(0, 8);
                     }
+                    boolean whitelisted = !enforced || allowed.contains(uuid);
                     batch.add("{\"uuid\":" + quote(id)
                             + ",\"name\":" + quote(name)
+                            + ",\"whitelisted\":" + whitelisted
                             + ",\"stats\":" + quote(Files.readString(file)) + "}");
                 } catch (IllegalArgumentException | IOException ex) {
                     getLogger().warning("Skipped " + fileName + ": " + ex.getMessage());

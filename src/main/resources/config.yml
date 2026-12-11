@@ -1,0 +1,6 @@
+﻿endpoint: "https://region.obphi.com/api/minecraft/update"
+secret: "ghsdfljksadfoihfaihjosadfa"
+heartbeat-seconds: 30
+stats-endpoint: "https://region.obphi.com/api/stats/update"
+stats-interval-minutes: 5
+skins-endpoint: "https://region.obphi.com/api/skins/update"
