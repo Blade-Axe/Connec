@@ -34,6 +34,8 @@ import io.papermc.paper.world.WorldClocks;
 import java.util.HashSet;
 import org.bukkit.OfflinePlayer;
 
+import java.util.Map;
+
 public final class Connec extends JavaPlugin implements Listener {
 
     private final HttpClient http =
@@ -53,6 +55,8 @@ public final class Connec extends JavaPlugin implements Listener {
             Pattern.compile("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}");
     private final Deque<UUID> skinQueue = new ConcurrentLinkedDeque<>();
     private final Set<UUID> skinQueued = ConcurrentHashMap.newKeySet();
+    // The change time of each advancement file at the last push.
+    private final Map<String, Long> advSent = new ConcurrentHashMap<>();
     private String skinsEndpoint;
 
     @Override
@@ -164,7 +168,30 @@ public final class Connec extends JavaPlugin implements Listener {
         return null;
     }
 
+    // Returns the text of the advancement file.
+    // Returns null when the file is missing or did not change since the last push.
+        private String readAdvancements(Path advDir, String id) {
+            Path file = advDir.resolve(id + ".json");
+            try {
+                if (!Files.isRegularFile(file)) {
+                    return null;
+                }
+                long modified = Files.getLastModifiedTime(file).toMillis();
+                Long last = advSent.get(id);
+                if (last != null && last == modified) {
+                    return null;
+                }
+                String text = Files.readString(file);
+                advSent.put(id, modified);
+                return text;
+            } catch (IOException ex) {
+                getLogger().warning("Could not read advancements of " + id + ": " + ex.getMessage());
+                return null;
+            }
+        }
+
     private void pushStats(Path dir, Set<UUID> allowed, boolean enforced) {
+        Path advDir = dir.resolveSibling("advancements");
         List<String> batch = new ArrayList<>();
         try (Stream<Path> files = Files.list(dir)) {
             for (Path file : files.toList()) {
@@ -180,10 +207,13 @@ public final class Connec extends JavaPlugin implements Listener {
                         name = id.substring(0, 8);
                     }
                     boolean whitelisted = !enforced || allowed.contains(uuid);
+                    String advancements = readAdvancements(advDir, id);
                     batch.add("{\"uuid\":" + quote(id)
                             + ",\"name\":" + quote(name)
                             + ",\"whitelisted\":" + whitelisted
-                            + ",\"stats\":" + quote(Files.readString(file)) + "}");
+                            + ",\"stats\":" + quote(Files.readString(file))
+                            + (advancements == null ? "" : ",\"advancements\":" + quote(advancements))
+                            + "}");
                 } catch (IllegalArgumentException | IOException ex) {
                     getLogger().warning("Skipped " + fileName + ": " + ex.getMessage());
                 }
