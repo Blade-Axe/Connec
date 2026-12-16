@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.bladeaxe"
-version = "4.0.4"
+version = "5.0.0"
 
 repositories {
     mavenCentral()

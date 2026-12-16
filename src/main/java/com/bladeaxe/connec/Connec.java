@@ -35,6 +35,22 @@ import java.util.HashSet;
 import org.bukkit.OfflinePlayer;
 
 import java.util.Map;
+import java.util.HashMap;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.Base64;
+import java.util.Objects;
+import java.util.TreeMap;
+import java.util.zip.GZIPOutputStream;
+import com.google.gson.Gson;
+import com.google.gson.reflect.TypeToken;
 
 public final class Connec extends JavaPlugin implements Listener {
 
@@ -55,13 +71,26 @@ public final class Connec extends JavaPlugin implements Listener {
             Pattern.compile("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}");
     private final Deque<UUID> skinQueue = new ConcurrentLinkedDeque<>();
     private final Set<UUID> skinQueued = ConcurrentHashMap.newKeySet();
-    // The change time of each advancement file at the last push.
-    private final Map<String, Long> advSent = new ConcurrentHashMap<>();
+
+    private record PlayerCache(long statsMtime, long advMtime, String advHash, boolean whitelisted, String name) {}
+
+    private static final Pattern SKIN_URL_HASH =
+            Pattern.compile("https?://textures\\.minecraft\\.net/texture/([0-9a-fA-F]{16,80})");
+    private static final DateTimeFormatter ADV_TIME =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss Z");
+
+    private final Gson gson = new Gson();
+    private final Map<String, PlayerCache> syncCache = new ConcurrentHashMap<>();
+    private final Map<UUID, String> sentSkins = new ConcurrentHashMap<>();
+    private volatile String lastStatusState = null;
+    private Path cacheFile;
     private String skinsEndpoint;
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
+        cacheFile = getDataFolder().toPath().resolve("sync-cache.json");
+        loadSyncCache();
         endpoint = getConfig().getString("endpoint", "");
         secret = getConfig().getString("secret", "");
         long ticks = getConfig().getLong("heartbeat-seconds", 30) * 20L;
@@ -80,22 +109,23 @@ public final class Connec extends JavaPlugin implements Listener {
 
     @Override
     public void onDisable() {
+        saveSyncCache();
         send(endpoint, "{\"online\":false}", true);
     }
 
     @EventHandler
     public void onJoin(PlayerJoinEvent event) {
-        schedulePush();
+        schedulePush(true);
     }
 
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
-        schedulePush();
+        schedulePush(false);
     }
 
     // Wait one tick. Then the player list is correct for a leaving player.
-    private void schedulePush() {
-        getServer().getScheduler().runTask(this, () -> push(true));
+    private void schedulePush(boolean includeSkins) {
+        getServer().getScheduler().runTask(this, () -> push(includeSkins));
     }
 
     private void push(boolean includeSkins) {
@@ -104,34 +134,96 @@ public final class Connec extends JavaPlugin implements Listener {
                         + ",\"uuid\":" + quote(p.getUniqueId().toString()) + "}")
                 .toList();
         String motd = legacy.serialize(getServer().motd());
-
         long days = getServer().getWorlds().getFirst().getFullTime(WorldClocks.OVERWORLD) / 24000L;
+        String version = getServer().getMinecraftVersion();
+        int max = getServer().getMaxPlayers();
+        String playersJson = "[" + String.join(",", players) + "]";
 
         StringBuilder skins = new StringBuilder();
+        Map<UUID, String> skinBatch = new HashMap<>();
         if (includeSkins) {
             for (Player player : getServer().getOnlinePlayers()) {
                 for (ProfileProperty property : player.getPlayerProfile().getProperties()) {
-                    if (property.getName().equals("textures")) {
-                        if (!skins.isEmpty()) {
-                            skins.append(',');
-                        }
+                    if (!property.getName().equals("textures")) continue;
+                    String hash = extractSkinHash(property.getValue());
+                    if (hash != null && !hash.equals(sentSkins.get(player.getUniqueId()))) {
+                        if (!skins.isEmpty()) skins.append(',');
                         skins.append(quote(player.getUniqueId().toString()))
                                 .append(':')
-                                .append(quote(property.getValue()));
+                                .append(quote(hash));
+                        skinBatch.put(player.getUniqueId(), hash);
                     }
                 }
             }
         }
 
+        String statusState = motd + "\0" + version + "\0" + days + "\0" + max + "\0" + playersJson;
+        if (statusState.equals(lastStatusState) && skinBatch.isEmpty()) {
+            sendHeartbeat();
+            return;
+        }
+
         String json = "{"
                 + "\"motd\":" + quote(motd) + ","
-                + "\"version\":" + quote(getServer().getMinecraftVersion()) + ","
+                + "\"version\":" + quote(version) + ","
                 + "\"days\":" + days + ","
-                + "\"max\":" + getServer().getMaxPlayers() + ","
+                + "\"max\":" + max + ","
                 + "\"skins\":{" + skins + "},"
-                + "\"players\":[" + String.join(",", players) + "]"
+                + "\"players\":" + playersJson
                 + "}";
-        send(endpoint, json, false);
+        sendStatus(json, statusState, skinBatch);
+    }
+
+    private void sendHeartbeat() {
+        if (endpoint == null || endpoint.isBlank()) return;
+        try {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(endpoint))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("Authorization", "Bearer " + secret)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"heartbeat\":true}"))
+                    .build();
+            http.sendAsync(request, HttpResponse.BodyHandlers.discarding())
+                    .thenAccept(res -> {
+                        if (res.statusCode() == 205) {
+                            lastStatusState = null;
+                            getServer().getScheduler().runTask(this, () -> push(false));
+                        }
+                    })
+                    .exceptionally(ex -> {
+                        getLogger().warning("Heartbeat failed: " + ex.getMessage());
+                        return null;
+                    });
+        } catch (Exception ex) {
+            getLogger().warning("Heartbeat failed: " + ex.getMessage());
+        }
+    }
+
+    private void sendStatus(String json, String statusState, Map<UUID, String> skinBatch) {
+        if (endpoint == null || endpoint.isBlank()) return;
+        try {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(endpoint))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("Authorization", "Bearer " + secret)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(json))
+                    .build();
+            http.sendAsync(request, HttpResponse.BodyHandlers.discarding())
+                    .thenAccept(res -> {
+                        if (res.statusCode() / 100 == 2) {
+                            lastStatusState = statusState;
+                            sentSkins.putAll(skinBatch);
+                        } else {
+                            getLogger().warning("Status push failed: HTTP " + res.statusCode());
+                        }
+                    })
+                    .exceptionally(ex -> {
+                        getLogger().warning("Push failed: " + ex.getMessage());
+                        return null;
+                    });
+        } catch (Exception ex) {
+            getLogger().warning("Push failed: " + ex.getMessage());
+        }
     }
 
     private void refreshStats() {
@@ -170,29 +262,66 @@ public final class Connec extends JavaPlugin implements Listener {
 
     // Returns the text of the advancement file.
     // Returns null when the file is missing or did not change since the last push.
-        private String readAdvancements(Path advDir, String id) {
-            Path file = advDir.resolve(id + ".json");
-            try {
-                if (!Files.isRegularFile(file)) {
-                    return null;
-                }
-                long modified = Files.getLastModifiedTime(file).toMillis();
-                Long last = advSent.get(id);
-                if (last != null && last == modified) {
-                    return null;
-                }
-                String text = Files.readString(file);
-                advSent.put(id, modified);
-                return text;
-            } catch (IOException ex) {
-                getLogger().warning("Could not read advancements of " + id + ": " + ex.getMessage());
+    // Returns the finished advancements of one player as JSON text.
+    // Returns null when the file is missing or did not change since the last good push.
+    private String readAdvancements(
+            Path advDir, String id, PlayerCache cached, long[] outMtime, String[] outHash) {
+        Path file = advDir.resolve(id + ".json");
+        try {
+            if (!Files.isRegularFile(file)) {
                 return null;
             }
+            long modified = Files.getLastModifiedTime(file).toMillis();
+            if (cached != null && cached.advMtime() == modified) {
+                return null;
+            }
+            JsonObject root = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+            TreeMap<String, Long> sorted = new TreeMap<>();
+            for (Map.Entry<String, JsonElement> entry : root.entrySet()) {
+                String rawId = entry.getKey();
+                if (rawId.startsWith("minecraft:recipes/") || !entry.getValue().isJsonObject()) {
+                    continue;
+                }
+                JsonObject value = entry.getValue().getAsJsonObject();
+                if (!value.has("done") || !value.get("done").getAsBoolean()) {
+                    continue;
+                }
+                long latest = 0;
+                if (value.has("criteria") && value.get("criteria").isJsonObject()) {
+                    for (Map.Entry<String, JsonElement> c : value.getAsJsonObject("criteria").entrySet()) {
+                        if (c.getValue().isJsonPrimitive() && c.getValue().getAsJsonPrimitive().isString()) {
+                            try {
+                                long ms = OffsetDateTime.parse(c.getValue().getAsString(), ADV_TIME)
+                                        .toInstant().toEpochMilli();
+                                latest = Math.max(latest, ms);
+                            } catch (Exception ignored) {}
+                        }
+                    }
+                }
+                String shortId = rawId.startsWith("minecraft:") ? rawId.substring(10) : rawId;
+                sorted.put(shortId, latest);
+            }
+            JsonObject compact = new JsonObject();
+            sorted.forEach(compact::addProperty);
+            String json = compact.toString();
+            String hash = sha256(json);
+            outMtime[0] = modified;
+            outHash[0] = hash;
+            if (cached != null && hash.equals(cached.advHash())) {
+                return null;
+            }
+            return json;
+        } catch (IOException | RuntimeException ex) {
+            getLogger().warning("Could not read advancements of " + id + ": " + ex.getMessage());
+            return null;
         }
+    }
 
     private void pushStats(Path dir, Set<UUID> allowed, boolean enforced) {
         Path advDir = dir.resolveSibling("advancements");
         List<String> batch = new ArrayList<>();
+        Map<String, PlayerCache> pending = new HashMap<>();
+        long chars = 0;
         try (Stream<Path> files = Files.list(dir)) {
             for (Path file : files.toList()) {
                 String fileName = file.getFileName().toString();
@@ -202,53 +331,100 @@ public final class Connec extends JavaPlugin implements Listener {
                 String id = fileName.substring(0, fileName.length() - 5);
                 try {
                     UUID uuid = UUID.fromString(id);
+                    PlayerCache cached = syncCache.get(id);
+                    long statsMtime = Files.getLastModifiedTime(file).toMillis();
                     String name = getServer().getOfflinePlayer(uuid).getName();
                     if (name == null) {
                         name = id.substring(0, 8);
                     }
                     boolean whitelisted = !enforced || allowed.contains(uuid);
-                    String advancements = readAdvancements(advDir, id);
-                    batch.add("{\"uuid\":" + quote(id)
-                            + ",\"name\":" + quote(name)
-                            + ",\"whitelisted\":" + whitelisted
-                            + ",\"stats\":" + quote(Files.readString(file))
-                            + (advancements == null ? "" : ",\"advancements\":" + quote(advancements))
-                            + "}");
+
+                    long[] advMtime = { cached != null ? cached.advMtime() : -1L };
+                    String[] advHash = { cached != null ? cached.advHash() : "" };
+                    String advancements = readAdvancements(advDir, id, cached, advMtime, advHash);
+
+                    boolean statsChanged = cached == null || cached.statsMtime() != statsMtime;
+                    boolean nameChanged = cached == null || !Objects.equals(cached.name(), name);
+                    boolean whitelistChanged = cached == null || cached.whitelisted() != whitelisted;
+
+                    PlayerCache next = new PlayerCache(statsMtime, advMtime[0], advHash[0], whitelisted, name);
+
+                    if (!statsChanged && !nameChanged && !whitelistChanged && advancements == null) {
+                        // Update advMtime in memory if only recipes/criteria touched the file.
+                        if (cached != null && advMtime[0] != cached.advMtime()) {
+                            syncCache.put(id, next);
+                        }
+                        continue;
+                    }
+
+                    StringBuilder entry = new StringBuilder("{\"uuid\":").append(quote(id));
+                    if (statsChanged || nameChanged) {
+                        entry.append(",\"name\":").append(quote(name));
+                    }
+                    if (statsChanged) {
+                        String compactStats = JsonParser.parseString(Files.readString(file)).toString();
+                        entry.append(",\"stats\":").append(compactStats);
+                    }
+                    if (whitelistChanged) {
+                        entry.append(",\"whitelisted\":").append(whitelisted);
+                    }
+                    if (advancements != null) {
+                        entry.append(",\"advancements\":").append(advancements);
+                    }
+                    entry.append('}');
+
+                    batch.add(entry.toString());
+                    pending.put(id, next);
+                    chars += entry.length();
                 } catch (IllegalArgumentException | IOException ex) {
                     getLogger().warning("Skipped " + fileName + ": " + ex.getMessage());
                 }
-                if (batch.size() >= 50) {
-                    sendBatch(batch);
+                if (batch.size() >= 20 || chars > 400_000) {
+                    sendBatch(batch, pending);
+                    chars = 0;
                 }
             }
         } catch (IOException ex) {
             getLogger().warning("Could not read stats folder: " + ex.getMessage());
         }
-        sendBatch(batch);
+        sendBatch(batch, pending);
     }
 
-    private void sendBatch(List<String> batch) {
+    private void sendBatch(List<String> batch, Map<String, PlayerCache> pending) {
         if (batch.isEmpty()) {
             return;
         }
-        sendStats("{\"players\":[" + String.join(",", batch) + "]}");
+        sendStats("{\"players\":[" + String.join(",", batch) + "]}", new HashMap<>(pending));
         batch.clear();
+        pending.clear();
     }
 
-    // Like send(), but it reads the answer. The answer lists the players without a skin.
-    private void sendStats(String json) {
+    private void sendStats(String json, Map<String, PlayerCache> sent) {
         if (statsEndpoint == null || statsEndpoint.isBlank()) {
             return;
         }
         try {
-            HttpRequest request = HttpRequest.newBuilder(URI.create(statsEndpoint))
-                    .timeout(Duration.ofSeconds(10))
+            byte[] raw = json.getBytes(StandardCharsets.UTF_8);
+            HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(statsEndpoint))
+                    .timeout(Duration.ofSeconds(30))
                     .header("Authorization", "Bearer " + secret)
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(json))
-                    .build();
-            http.sendAsync(request, HttpResponse.BodyHandlers.ofString())
-                    .thenAccept(res -> queueMissingSkins(res.body()))
+                    .header("Content-Type", "application/json");
+            if (raw.length > 256) {
+                builder.header("Content-Encoding", "gzip")
+                        .POST(HttpRequest.BodyPublishers.ofByteArray(gzip(raw)));
+            } else {
+                builder.POST(HttpRequest.BodyPublishers.ofByteArray(raw));
+            }
+            http.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofString())
+                    .thenAccept(res -> {
+                        if (res.statusCode() / 100 == 2) {
+                            syncCache.putAll(sent);
+                            saveSyncCache();
+                            queueMissingSkins(res.body());
+                        } else {
+                            getLogger().warning("Stats push failed: HTTP " + res.statusCode());
+                        }
+                    })
                     .exceptionally(ex -> {
                         getLogger().warning("Push failed: " + ex.getMessage());
                         return null;
@@ -279,10 +455,14 @@ public final class Connec extends JavaPlugin implements Listener {
                     boolean found = false;
                     for (ProfileProperty property : profile.getProperties()) {
                         if (property.getName().equals("textures")) {
-                            found = true;
-                            send(skinsEndpoint,
-                                    "{\"skins\":{" + quote(uuid.toString()) + ":" + quote(property.getValue()) + "}}",
-                                    false);
+                            String hash = extractSkinHash(property.getValue());
+                            if (hash != null) {
+                                found = true;
+                                sentSkins.put(uuid, hash);
+                                send(skinsEndpoint,
+                                        "{\"skins\":{" + quote(uuid.toString()) + ":" + quote(hash) + "}}",
+                                        false);
+                            }
                         }
                     }
                     // No skin came back. Allow a new try after the next stats push.
@@ -342,5 +522,63 @@ public final class Connec extends JavaPlugin implements Listener {
             }
         }
         return sb.append('"').toString();
+    }
+
+    private String extractSkinHash(String base64) {
+        try {
+            String decoded = new String(Base64.getDecoder().decode(base64), StandardCharsets.UTF_8);
+            JsonObject root = JsonParser.parseString(decoded).getAsJsonObject();
+            String url = root.getAsJsonObject("textures")
+                    .getAsJsonObject("SKIN")
+                    .get("url").getAsString();
+            Matcher m = SKIN_URL_HASH.matcher(url);
+            return m.find() ? m.group(1).toLowerCase() : null;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    private String sha256(String text) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(text.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                hex.append(String.format("%02x", b));
+            }
+            return hex.toString();
+        } catch (Exception ex) {
+            return String.valueOf(text.hashCode());
+        }
+    }
+
+    private byte[] gzip(byte[] data) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (GZIPOutputStream gz = new GZIPOutputStream(out)) {
+            gz.write(data);
+        }
+        return out.toByteArray();
+    }
+
+    private synchronized void loadSyncCache() {
+        if (cacheFile == null || !Files.isRegularFile(cacheFile)) return;
+        try {
+            Map<String, PlayerCache> loaded = gson.fromJson(
+                    Files.readString(cacheFile),
+                    new TypeToken<Map<String, PlayerCache>>() {}.getType());
+            if (loaded != null) syncCache.putAll(loaded);
+        } catch (Exception ex) {
+            getLogger().warning("Could not load sync cache: " + ex.getMessage());
+        }
+    }
+
+    private synchronized void saveSyncCache() {
+        if (cacheFile == null) return;
+        try {
+            Files.createDirectories(cacheFile.getParent());
+            Files.writeString(cacheFile, gson.toJson(syncCache));
+        } catch (IOException ex) {
+            getLogger().warning("Could not save sync cache: " + ex.getMessage());
+        }
     }
 }
