@@ -371,6 +371,19 @@ public final class Connec extends JavaPlugin implements Listener {
                     if (advancements != null) {
                         entry.append(",\"advancements\":").append(advancements);
                     }
+                    OfflinePlayer offline = getServer().getOfflinePlayer(uuid);
+                    long first = offline.getFirstPlayed();
+                    if (first > 0) {
+                        entry.append(",\"first\":").append(first);
+                    }
+                    long last = offline.getLastSeen();
+                    if (last > 0) {
+                        entry.append(",\"last\":").append(last);
+                    }
+                    long lastLogin = offline.getLastLogin();
+                    if (lastLogin > 0){
+                        entry.append(",\"lastLogin\":").append(lastLogin);
+                    }
                     entry.append('}');
 
                     batch.add(entry.toString());
