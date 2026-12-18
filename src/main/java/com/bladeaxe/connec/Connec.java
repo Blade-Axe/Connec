@@ -324,7 +324,8 @@ public final class Connec extends JavaPlugin implements Listener {
         }
     }
 
-    // Returns the time of the story/root advancement in ms. Returns 0 when it is not found.
+    // Returns the earliest biome time of adventure/adventuring_time in ms.
+    // This is the time of the first tick after the first join. Returns 0 when not found.
     private long firstFromAdvancement(Path advDir, String id) {
         Path file = advDir.resolve(id + ".json");
         try {
@@ -332,7 +333,7 @@ public final class Connec extends JavaPlugin implements Listener {
                 return 0L;
             }
             JsonObject root = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
-            JsonElement element = root.get("minecraft:story/root");
+            JsonElement element = root.get("minecraft:adventure/adventuring_time");
             if (element == null || !element.isJsonObject()) {
                 return 0L;
             }
