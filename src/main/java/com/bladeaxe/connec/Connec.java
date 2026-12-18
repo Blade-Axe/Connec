@@ -72,7 +72,7 @@ public final class Connec extends JavaPlugin implements Listener {
     private final Deque<UUID> skinQueue = new ConcurrentLinkedDeque<>();
     private final Set<UUID> skinQueued = ConcurrentHashMap.newKeySet();
 
-    private record PlayerCache(long statsMtime, long advMtime, String advHash, boolean whitelisted, String name) {}
+    private record PlayerCache(long statsMtime, long advMtime, String advHash, boolean whitelisted, String name, long first, long last, long lastLogin) {}
 
     private static final Pattern SKIN_URL_HASH =
             Pattern.compile("https?://textures\\.minecraft\\.net/texture/([0-9a-fA-F]{16,80})");
@@ -85,6 +85,13 @@ public final class Connec extends JavaPlugin implements Listener {
     private volatile String lastStatusState = null;
     private Path cacheFile;
     private String skinsEndpoint;
+
+    // Players whose first join date is wrong in the server data.
+    private static final Set<String> FIRST_JOIN_FIX = Set.of(
+            "329994b9-ed66-4b18-9ab8-83e1aad1caa4",
+            "30da7c5c-1d06-4ac7-8668-632f7adff3bf",
+            "43c43106-1ed9-48a3-85b7-3bb7f1cc90ce",
+            "3a4d496d-f972-4a5a-a9a8-ca9ead805d4d");
 
     @Override
     public void onEnable() {
@@ -317,6 +324,41 @@ public final class Connec extends JavaPlugin implements Listener {
         }
     }
 
+    // Returns the time of the story/root advancement in ms. Returns 0 when it is not found.
+    private long firstFromAdvancement(Path advDir, String id) {
+        Path file = advDir.resolve(id + ".json");
+        try {
+            if (!Files.isRegularFile(file)) {
+                return 0L;
+            }
+            JsonObject root = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+            JsonElement element = root.get("minecraft:story/root");
+            if (element == null || !element.isJsonObject()) {
+                return 0L;
+            }
+            JsonObject value = element.getAsJsonObject();
+            if (!value.has("criteria") || !value.get("criteria").isJsonObject()) {
+                return 0L;
+            }
+            long earliest = 0L;
+            for (Map.Entry<String, JsonElement> c : value.getAsJsonObject("criteria").entrySet()) {
+                if (c.getValue().isJsonPrimitive() && c.getValue().getAsJsonPrimitive().isString()) {
+                    try {
+                        long ms = OffsetDateTime.parse(c.getValue().getAsString(), ADV_TIME)
+                                .toInstant().toEpochMilli();
+                        if (earliest == 0L || ms < earliest) {
+                            earliest = ms;
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+            return earliest;
+        } catch (IOException | RuntimeException ex) {
+            getLogger().warning("Could not read first join time of " + id + ": " + ex.getMessage());
+            return 0L;
+        }
+    }
+
     private void pushStats(Path dir, Set<UUID> allowed, boolean enforced) {
         Path advDir = dir.resolveSibling("advancements");
         List<String> batch = new ArrayList<>();
@@ -333,11 +375,22 @@ public final class Connec extends JavaPlugin implements Listener {
                     UUID uuid = UUID.fromString(id);
                     PlayerCache cached = syncCache.get(id);
                     long statsMtime = Files.getLastModifiedTime(file).toMillis();
-                    String name = getServer().getOfflinePlayer(uuid).getName();
+                    OfflinePlayer offline = getServer().getOfflinePlayer(uuid);
+                    String name = offline.getName();
                     if (name == null) {
                         name = id.substring(0, 8);
                     }
                     boolean whitelisted = !enforced || allowed.contains(uuid);
+
+                    long first = offline.getFirstPlayed();
+                    if (FIRST_JOIN_FIX.contains(id)) {
+                        long fixed = firstFromAdvancement(advDir, id);
+                        if (fixed > 0) {
+                            first = fixed;
+                        }
+                    }
+                    long last = offline.getLastSeen();
+                    long lastLogin = offline.getLastLogin();
 
                     long[] advMtime = { cached != null ? cached.advMtime() : -1L };
                     String[] advHash = { cached != null ? cached.advHash() : "" };
@@ -346,10 +399,14 @@ public final class Connec extends JavaPlugin implements Listener {
                     boolean statsChanged = cached == null || cached.statsMtime() != statsMtime;
                     boolean nameChanged = cached == null || !Objects.equals(cached.name(), name);
                     boolean whitelistChanged = cached == null || cached.whitelisted() != whitelisted;
+                    boolean timesChanged = cached == null
+                            || cached.first() != first
+                            || cached.last() != last
+                            || cached.lastLogin() != lastLogin;
 
-                    PlayerCache next = new PlayerCache(statsMtime, advMtime[0], advHash[0], whitelisted, name);
+                    PlayerCache next = new PlayerCache(statsMtime, advMtime[0], advHash[0], whitelisted, name, first, last, lastLogin);
 
-                    if (!statsChanged && !nameChanged && !whitelistChanged && advancements == null) {
+                    if (!statsChanged && !nameChanged && !whitelistChanged && !timesChanged && advancements == null) {
                         // Update advMtime in memory if only recipes/criteria touched the file.
                         if (cached != null && advMtime[0] != cached.advMtime()) {
                             syncCache.put(id, next);
@@ -371,18 +428,14 @@ public final class Connec extends JavaPlugin implements Listener {
                     if (advancements != null) {
                         entry.append(",\"advancements\":").append(advancements);
                     }
-                    OfflinePlayer offline = getServer().getOfflinePlayer(uuid);
-                    long first = offline.getFirstPlayed();
                     if (first > 0) {
                         entry.append(",\"first\":").append(first);
                     }
-                    long last = offline.getLastSeen();
                     if (last > 0) {
                         entry.append(",\"last\":").append(last);
                     }
-                    long lastLogin = offline.getLastLogin();
-                    if (lastLogin > 0){
-                        entry.append(",\"lastLogin\":").append(lastLogin);
+                    if (lastLogin > 0) {
+                        entry.append(",\"lastJoined\":").append(lastLogin);
                     }
                     entry.append('}');
 
