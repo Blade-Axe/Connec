@@ -52,6 +52,16 @@ import java.util.zip.GZIPOutputStream;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 
+import java.util.Collection;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.PlayerInventory;
+import org.bukkit.inventory.meta.ItemMeta;
+
+import net.kyori.adventure.nbt.BinaryTag;
+import net.kyori.adventure.nbt.BinaryTagIO;
+import net.kyori.adventure.nbt.CompoundBinaryTag;
+
 public final class Connec extends JavaPlugin implements Listener {
 
     private final HttpClient http =
@@ -86,6 +96,9 @@ public final class Connec extends JavaPlugin implements Listener {
     private Path cacheFile;
     private String skinsEndpoint;
 
+    private String armourEndpoint;
+    private final Map<UUID, String> sentArmour = new ConcurrentHashMap<>();
+
     // Players whose first join date is wrong in the server data.
     private static final Set<String> FIRST_JOIN_FIX = Set.of(
             "329994b9-ed66-4b18-9ab8-83e1aad1caa4",
@@ -112,6 +125,12 @@ public final class Connec extends JavaPlugin implements Listener {
         skinsEndpoint = getConfig().getString("skins-endpoint", "");
         // One lookup every 2 seconds, so Mojang does not refuse the requests.
         getServer().getScheduler().runTaskTimer(this, this::processSkinQueue, 100L, 40L);
+
+        armourEndpoint = getConfig().getString("armour-endpoint", "");
+        getServer().getScheduler().runTaskTimer(
+                this, () -> pushArmour(getServer().getOnlinePlayers()), 60L, ticks);
+
+        getServer().getScheduler().runTaskLater(this, this::backfillArmour, 200L);
     }
 
     @Override
@@ -127,6 +146,7 @@ public final class Connec extends JavaPlugin implements Listener {
 
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
+        pushArmour(List.of(event.getPlayer()));
         schedulePush(false);
     }
 
@@ -179,6 +199,152 @@ public final class Connec extends JavaPlugin implements Listener {
                 + "\"players\":" + playersJson
                 + "}";
         sendStatus(json, statusState, skinBatch);
+    }
+
+    private void pushArmour(Collection<? extends Player> players) {
+        if (armourEndpoint == null || armourEndpoint.isBlank()) return;
+        JsonObject changed = new JsonObject();
+        Map<UUID, String> batch = new HashMap<>();
+        for (Player player : players) {
+            PlayerInventory inventory = player.getInventory();
+            JsonObject armour = new JsonObject();
+            addArmour(armour, "head", inventory.getHelmet());
+            addArmour(armour, "chest", inventory.getChestplate());
+            addArmour(armour, "legs", inventory.getLeggings());
+            addArmour(armour, "feet", inventory.getBoots());
+            String text = armour.toString();
+            if (!text.equals(sentArmour.get(player.getUniqueId()))) {
+                changed.add(player.getUniqueId().toString(), armour);
+                batch.put(player.getUniqueId(), text);
+            }
+        }
+        postArmour(changed, batch);
+    }
+
+    private void postArmour(JsonObject changed, Map<UUID, String> batch) {
+        if (batch.isEmpty() || armourEndpoint == null || armourEndpoint.isBlank()) return;
+        JsonObject body = new JsonObject();
+        body.add("armour", changed);
+        try {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(armourEndpoint))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("Authorization", "Bearer " + secret)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+                    .build();
+            http.sendAsync(request, HttpResponse.BodyHandlers.discarding())
+                    .thenAccept(res -> {
+                        if (res.statusCode() / 100 == 2) {
+                            sentArmour.putAll(batch);
+                        } else {
+                            getLogger().warning("Armour push failed: HTTP " + res.statusCode());
+                        }
+                    })
+                    .exceptionally(ex -> {
+                        getLogger().warning("Armour push failed: " + ex.getMessage());
+                        return null;
+                    });
+        } catch (Exception ex) {
+            getLogger().warning("Armour push failed: " + ex.getMessage());
+        }
+    }
+
+    // Reads the player files away from the main thread.
+    private void backfillArmour() {
+        Path stats = findStatsDir();
+        if (stats == null) return;
+        Path dir = stats.resolveSibling("data");
+        getServer().getScheduler().runTaskAsynchronously(this, () -> {
+            Map<UUID, Map<String, byte[]>> found = new HashMap<>();
+            try (Stream<Path> files = Files.list(dir)) {
+                for (Path file : files.toList()) {
+                    String name = file.getFileName().toString();
+                    if (!name.endsWith(".dat")) continue;
+                    try {
+                        UUID uuid = UUID.fromString(name.substring(0, name.length() - 4));
+                        found.put(uuid, readArmourFile(file));
+                    } catch (IOException | RuntimeException ex) {
+                        getLogger().warning("Skipped " + name + ": " + ex.getMessage());
+                    }
+                }
+            } catch (IOException ex) {
+                getLogger().warning("Could not read player data: " + ex.getMessage());
+            }
+            getServer().getScheduler().runTask(this, () -> sendOfflineArmour(found));
+        });
+    }
+
+    private Map<String, byte[]> readArmourFile(Path file) throws IOException {
+        CompoundBinaryTag root = BinaryTagIO.unlimitedReader().read(file, BinaryTagIO.Compression.GZIP);
+        Map<String, CompoundBinaryTag> items = new HashMap<>();
+
+        // Format of 1.21.5 and later.
+        CompoundBinaryTag equipment = root.getCompound("equipment");
+        for (String slot : List.of("head", "chest", "legs", "feet")) {
+            CompoundBinaryTag item = equipment.getCompound(slot);
+            if (!item.keySet().isEmpty()) items.put(slot, item);
+        }
+        // Older format.
+        for (BinaryTag tag : root.getList("Inventory")) {
+            if (!(tag instanceof CompoundBinaryTag item)) continue;
+            String slot = switch (item.getByte("Slot")) {
+                case 100 -> "feet";
+                case 101 -> "legs";
+                case 102 -> "chest";
+                case 103 -> "head";
+                default -> null;
+            };
+            if (slot != null) items.put(slot, item.remove("Slot"));
+        }
+
+        Map<String, byte[]> result = new HashMap<>();
+        for (Map.Entry<String, CompoundBinaryTag> entry : items.entrySet()) {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            BinaryTagIO.writer().write(
+                    entry.getValue().putInt("DataVersion", root.getInt("DataVersion")),
+                    bytes, BinaryTagIO.Compression.GZIP);
+            result.put(entry.getKey(), bytes.toByteArray());
+        }
+        return result;
+    }
+
+    // Runs on the main thread.
+    private void sendOfflineArmour(Map<UUID, Map<String, byte[]>> found) {
+        JsonObject changed = new JsonObject();
+        Map<UUID, String> batch = new HashMap<>();
+        for (Map.Entry<UUID, Map<String, byte[]>> player : found.entrySet()) {
+            // The live push handles online players. Their file can be old.
+            if (getServer().getPlayer(player.getKey()) != null) continue;
+            JsonObject armour = new JsonObject();
+            for (String slot : List.of("head", "chest", "legs", "feet")) {
+                byte[] data = player.getValue().get(slot);
+                if (data == null) continue;
+                try {
+                    addArmour(armour, slot, ItemStack.deserializeBytes(data));
+                } catch (RuntimeException ex) {
+                    getLogger().warning("Bad item for " + player.getKey() + ": " + ex.getMessage());
+                }
+            }
+            changed.add(player.getKey().toString(), armour);
+            batch.put(player.getKey(), armour.toString());
+            if (batch.size() >= 50) {
+                postArmour(changed, batch);
+                changed = new JsonObject();
+                batch = new HashMap<>();
+            }
+        }
+        postArmour(changed, batch);
+    }
+
+    private void addArmour(JsonObject armour, String slot, ItemStack item) {
+        if (item == null || item.isEmpty()) return;
+        JsonObject entry = new JsonObject();
+        entry.addProperty("id", item.getType().getKey().getKey());
+        ItemMeta meta = item.getItemMeta();
+        if (meta != null && meta.hasCustomName()) {
+            entry.addProperty("name", PlainTextComponentSerializer.plainText().serialize(meta.customName()));
+        }
+        armour.add(slot, entry);
     }
 
     private void sendHeartbeat() {

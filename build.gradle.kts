@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.bladeaxe"
-version = "5.1.2"
+version = "6.0.0"
 
 repositories {
     mavenCentral()
@@ -14,6 +14,7 @@ repositories {
 
 dependencies {
     compileOnly("io.papermc.paper:paper-api:26.3.build.+")
+    compileOnly("net.kyori:adventure-nbt:5.2.0")
 }
 
 java {
