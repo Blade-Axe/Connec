@@ -62,6 +62,12 @@ import net.kyori.adventure.nbt.BinaryTag;
 import net.kyori.adventure.nbt.BinaryTagIO;
 import net.kyori.adventure.nbt.CompoundBinaryTag;
 
+import com.google.gson.JsonArray;
+import io.papermc.paper.registry.RegistryAccess;
+import io.papermc.paper.registry.RegistryKey;
+import org.bukkit.inventory.meta.ArmorMeta;
+import org.bukkit.inventory.meta.trim.ArmorTrim;
+
 public final class Connec extends JavaPlugin implements Listener {
 
     private final HttpClient http =
@@ -350,6 +356,36 @@ public final class Connec extends JavaPlugin implements Listener {
                     ? meta.getEnchantmentGlintOverride()
                     : meta.hasEnchants();
             if (glint) entry.addProperty("glint", true);
+        }
+        if (meta != null && meta.hasEnchants()) {
+            var registry = RegistryAccess.registryAccess().getRegistry(RegistryKey.ENCHANTMENT);
+            // A sorted map keeps the same order, so equal armour gives equal text.
+            TreeMap<String, Integer> sorted = new TreeMap<>();
+            meta.getEnchants().forEach((enchant, level) -> {
+                var key = registry.getKey(enchant);
+                if (key != null) sorted.put(key.getKey(), level);
+            });
+            JsonArray enchants = new JsonArray();
+            sorted.forEach((id, level) -> {
+                JsonObject one = new JsonObject();
+                one.addProperty("id", id);
+                one.addProperty("level", level);
+                enchants.add(one);
+            });
+            entry.add("enchants", enchants);
+        }
+        if (meta instanceof ArmorMeta armorMeta && armorMeta.hasTrim()) {
+            ArmorTrim trim = armorMeta.getTrim();
+            var pattern = RegistryAccess.registryAccess()
+                    .getRegistry(RegistryKey.TRIM_PATTERN).getKey(trim.getPattern());
+            var material = RegistryAccess.registryAccess()
+                    .getRegistry(RegistryKey.TRIM_MATERIAL).getKey(trim.getMaterial());
+            if (pattern != null && material != null) {
+                JsonObject json = new JsonObject();
+                json.addProperty("pattern", pattern.getKey());
+                json.addProperty("material", material.getKey());
+                entry.add("trim", json);
+            }
         }
         armour.add(slot, entry);
     }
