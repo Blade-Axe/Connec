@@ -344,6 +344,13 @@ public final class Connec extends JavaPlugin implements Listener {
         if (meta != null && meta.hasCustomName()) {
             entry.addProperty("name", PlainTextComponentSerializer.plainText().serialize(meta.customName()));
         }
+        if (meta != null) {
+            // An item can force the glint on or off. If not, enchantments decide.
+            boolean glint = meta.hasEnchantmentGlintOverride()
+                    ? meta.getEnchantmentGlintOverride()
+                    : meta.hasEnchants();
+            if (glint) entry.addProperty("glint", true);
+        }
         armour.add(slot, entry);
     }
 
