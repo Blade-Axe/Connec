@@ -5,3 +5,4 @@ stats-endpoint: "https://region.obphi.com/api/stats/update"
 stats-interval-minutes: 5
 skins-endpoint: "https://region.obphi.com/api/skins/update"
 armour-endpoint: "https://region.obphi.com/api/armour/update"
+afk-minutes: 5

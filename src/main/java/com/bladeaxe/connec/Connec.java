@@ -68,6 +68,8 @@ import io.papermc.paper.registry.RegistryKey;
 import org.bukkit.inventory.meta.ArmorMeta;
 import org.bukkit.inventory.meta.trim.ArmorTrim;
 
+import java.nio.file.StandardCopyOption;
+
 public final class Connec extends JavaPlugin implements Listener {
 
     private final HttpClient http =
@@ -105,6 +107,13 @@ public final class Connec extends JavaPlugin implements Listener {
     private String armourEndpoint;
     private final Map<UUID, String> sentArmour = new ConcurrentHashMap<>();
 
+    private Duration afkAfter;
+    private Set<UUID> lastAfk = Set.of();
+
+    private static final long AFK_CHECK_TICKS = 100L;
+    private final Map<String, Long> afkTicks = new ConcurrentHashMap<>();
+    private Path afkFile;
+
     // Players whose first join date is wrong in the server data.
     private static final Set<String> FIRST_JOIN_FIX = Set.of(
             "329994b9-ed66-4b18-9ab8-83e1aad1caa4",
@@ -137,6 +146,13 @@ public final class Connec extends JavaPlugin implements Listener {
                 this, () -> pushArmour(getServer().getOnlinePlayers()), 60L, ticks);
 
         getServer().getScheduler().runTaskLater(this, this::backfillArmour, 200L);
+
+        afkAfter = Duration.ofMinutes(Math.max(1L, getConfig().getLong("afk-minutes", 5)));
+        // Looks for a change every 5 seconds.
+        getServer().getScheduler().runTaskTimer(this, this::checkAfk, 100L, AFK_CHECK_TICKS);
+
+        afkFile = getDataFolder().toPath().resolve("afk-time.json");
+        loadAfkTime();
     }
 
     @Override
@@ -161,10 +177,58 @@ public final class Connec extends JavaPlugin implements Listener {
         getServer().getScheduler().runTask(this, () -> push(includeSkins));
     }
 
+    private boolean isAfk(Player player) {
+        return player.getIdleDuration().compareTo(afkAfter) >= 0;
+    }
+
+    // Sends the status only when a player becomes AFK or comes back.
+    private void checkAfk() {
+        Set<UUID> now = new HashSet<>();
+        for (Player player : getServer().getOnlinePlayers()) {
+            if (!isAfk(player)) continue;
+            UUID uuid = player.getUniqueId();
+            now.add(uuid);
+            // The first time, count the whole idle period. After that, count 5 seconds.
+            long ticks = lastAfk.contains(uuid)
+                    ? AFK_CHECK_TICKS
+                    : player.getIdleDuration().toMillis() / 50L;
+            afkTicks.merge(uuid.toString(), ticks, Long::sum);
+        }
+        if (!now.equals(lastAfk)) {
+            lastAfk = now;
+            push(false);
+        }
+    }
+
+    private void loadAfkTime() {
+        if (!Files.isRegularFile(afkFile)) return;
+        try {
+            Map<String, Long> loaded = gson.fromJson(
+                    Files.readString(afkFile),
+                    new TypeToken<Map<String, Long>>() {}.getType());
+            if (loaded != null) afkTicks.putAll(loaded);
+        } catch (Exception ex) {
+            getLogger().warning("Could not load AFK time: " + ex.getMessage());
+        }
+    }
+
+    // Writes a temporary file first. A crash cannot leave half a file.
+    private void saveAfkTime() {
+        try {
+            Files.createDirectories(afkFile.getParent());
+            Path temp = afkFile.resolveSibling("afk-time.tmp");
+            Files.writeString(temp, gson.toJson(afkTicks));
+            Files.move(temp, afkFile, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException ex) {
+            getLogger().warning("Could not save AFK time: " + ex.getMessage());
+        }
+    }
+
     private void push(boolean includeSkins) {
         List<String> players = getServer().getOnlinePlayers().stream()
                 .map(p -> "{\"name\":" + quote(p.getName())
-                        + ",\"uuid\":" + quote(p.getUniqueId().toString()) + "}")
+                        + ",\"uuid\":" + quote(p.getUniqueId().toString())
+                        + ",\"afk\":" + isAfk(p) + "}")
                 .toList();
         String motd = legacy.serialize(getServer().motd());
         long days = getServer().getWorlds().getFirst().getFullTime(WorldClocks.OVERWORLD) / 24000L;
@@ -631,6 +695,7 @@ public final class Connec extends JavaPlugin implements Listener {
                     if (statsChanged) {
                         String compactStats = JsonParser.parseString(Files.readString(file)).toString();
                         entry.append(",\"stats\":").append(compactStats);
+                        entry.append(",\"afk\":").append(afkTicks.getOrDefault(id, 0L));
                     }
                     if (whitelistChanged) {
                         entry.append(",\"whitelisted\":").append(whitelisted);
