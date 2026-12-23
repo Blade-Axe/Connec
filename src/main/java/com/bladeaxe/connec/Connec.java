@@ -109,6 +109,7 @@ public final class Connec extends JavaPlugin implements Listener {
 
     private Duration afkAfter;
     private Set<UUID> lastAfk = Set.of();
+    private final Map<UUID, Long> afkSince = new ConcurrentHashMap<>();
 
     private static final long AFK_CHECK_TICKS = 100L;
     private final Map<String, Long> afkTicks = new ConcurrentHashMap<>();
@@ -181,6 +182,16 @@ public final class Connec extends JavaPlugin implements Listener {
         return player.getIdleDuration().compareTo(afkAfter) >= 0;
     }
 
+    // The time of the last action. It stays the same while the player is AFK.
+    private long afkSince(Player player) {
+        if (!isAfk(player)) {
+            afkSince.remove(player.getUniqueId());
+            return 0L;
+        }
+        return afkSince.computeIfAbsent(player.getUniqueId(),
+                id -> System.currentTimeMillis() - player.getIdleDuration().toMillis());
+    }
+
     // Sends the status only when a player becomes AFK or comes back.
     private void checkAfk() {
         Set<UUID> now = new HashSet<>();
@@ -228,7 +239,8 @@ public final class Connec extends JavaPlugin implements Listener {
         List<String> players = getServer().getOnlinePlayers().stream()
                 .map(p -> "{\"name\":" + quote(p.getName())
                         + ",\"uuid\":" + quote(p.getUniqueId().toString())
-                        + ",\"afk\":" + isAfk(p) + "}")
+                        + ",\"afk\":" + isAfk(p)
+                        + ",\"afkSince\":" + afkSince(p) + "}")
                 .toList();
         String motd = legacy.serialize(getServer().motd());
         long days = getServer().getWorlds().getFirst().getFullTime(WorldClocks.OVERWORLD) / 24000L;
