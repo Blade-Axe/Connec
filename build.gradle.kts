@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.bladeaxe"
-version = "6.0.4"
+version = "7.0.0"
 
 repositories {
     mavenCentral()
@@ -21,6 +21,17 @@ java {
     toolchain.languageVersion = JavaLanguageVersion.of(25)
 }
 
+// Reads the line MC_SECRET=... of the .env file. Git ignores that file.
+val mcSecret = providers.fileContents(layout.projectDirectory.file(".env")).asText.map { text ->
+    text.lines()
+        .map { it.trim('\uFEFF', ' ', '\t') }
+        .firstOrNull { it.startsWith("MC_SECRET=") }
+        ?.substringAfter("=")
+        ?.trim()
+        ?.removeSurrounding("\"")
+        .orEmpty()
+}.orElse("")
+
 tasks {
     runServer {
         // Configure the Minecraft version for our task.
@@ -34,6 +45,17 @@ tasks {
         val props = mapOf("version" to version, "description" to project.description)
         filesMatching("paper-plugin.yml") {
             expand(props)
+        }
+
+        // The build puts the secret from the .env file into config.yml.
+        val secret = mcSecret.get()
+        if (secret.isEmpty()) {
+            logger.warn("MC_SECRET is not in the .env file. The plugin will have no secret.")
+        }
+        // A change of the secret must build config.yml again.
+        inputs.property("mcSecret", secret)
+        filesMatching("config.yml") {
+            expand("MC_SECRET" to secret)
         }
     }
 }

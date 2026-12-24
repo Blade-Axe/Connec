@@ -1,8 +1,8 @@
 ﻿endpoint: "https://region.obphi.com/api/minecraft/update"
-secret: "ghsdfljksadfoihfaihjosadfa"
-heartbeat-seconds: 30
+secret: "${MC_SECRET}"
+heartbeat-seconds: 60
 stats-endpoint: "https://region.obphi.com/api/stats/update"
-stats-interval-minutes: 5
+online-stats-seconds: 60
 skins-endpoint: "https://region.obphi.com/api/skins/update"
 armour-endpoint: "https://region.obphi.com/api/armour/update"
 afk-minutes: 5

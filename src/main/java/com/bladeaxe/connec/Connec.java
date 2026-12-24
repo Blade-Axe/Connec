@@ -115,6 +115,12 @@ public final class Connec extends JavaPlugin implements Listener {
     private final Map<String, Long> afkTicks = new ConcurrentHashMap<>();
     private Path afkFile;
 
+    // Offline players whose data must still go out: they left, or their last push failed.
+    private final Set<UUID> pendingPlayers = ConcurrentHashMap.newKeySet();
+    // The whitelist at the last stats push. Null before the first push.
+    private Set<UUID> lastAllowed = null;
+    private boolean lastEnforced;
+
     // Players whose first join date is wrong in the server data.
     private static final Set<String> FIRST_JOIN_FIX = Set.of(
             "329994b9-ed66-4b18-9ab8-83e1aad1caa4",
@@ -129,14 +135,14 @@ public final class Connec extends JavaPlugin implements Listener {
         loadSyncCache();
         endpoint = getConfig().getString("endpoint", "");
         secret = getConfig().getString("secret", "");
-        long ticks = getConfig().getLong("heartbeat-seconds", 30) * 20L;
+        long ticks = getConfig().getLong("heartbeat-seconds", 60) * 20L;
 
         getServer().getPluginManager().registerEvents(this, this);
         getServer().getScheduler().runTaskTimer(this, () -> push(false), 20L, ticks);
 
         statsEndpoint = getConfig().getString("stats-endpoint", "");
-        long statsTicks = Math.max(1L, getConfig().getLong("stats-interval-minutes", 5)) * 60L * 20L;
-        getServer().getScheduler().runTaskTimer(this, this::refreshStats, 200L, statsTicks);
+        long onlineSeconds = Math.max(20L, getConfig().getLong("online-stats-seconds", 60));
+        getServer().getScheduler().runTaskTimer(this, this::refreshStats, 200L, onlineSeconds * 20L);
 
         skinsEndpoint = getConfig().getString("skins-endpoint", "");
         // One lookup every 2 seconds, so Mojang does not refuse the requests.
@@ -159,6 +165,7 @@ public final class Connec extends JavaPlugin implements Listener {
     @Override
     public void onDisable() {
         saveSyncCache();
+        saveAfkTime();
         send(endpoint, "{\"online\":false}", true);
     }
 
@@ -170,6 +177,7 @@ public final class Connec extends JavaPlugin implements Listener {
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
         pushArmour(List.of(event.getPlayer()));
+        pendingPlayers.add(event.getPlayer().getUniqueId());
         schedulePush(false);
     }
 
@@ -224,7 +232,9 @@ public final class Connec extends JavaPlugin implements Listener {
     }
 
     // Writes a temporary file first. A crash cannot leave half a file.
-    private void saveAfkTime() {
+    // The server stop and the stats task can call this at the same time.
+    private synchronized void saveAfkTime() {
+        if (afkFile == null) return;
         try {
             Files.createDirectories(afkFile.getParent());
             Path temp = afkFile.resolveSibling("afk-time.tmp");
@@ -518,14 +528,14 @@ public final class Connec extends JavaPlugin implements Listener {
         }
     }
 
+    // Sends the online players and the offline players that have a change.
+    // All players are compared one time only, at the start of the server.
     private void refreshStats() {
         Path dir = findStatsDir();
         if (dir == null) {
             getLogger().warning("Stats folder not found.");
             return;
         }
-        // Save the player files first. Then the files hold the newest values.
-        getServer().savePlayers();
         // Read the whitelist on the main thread. The async task only reads this copy.
         Set<UUID> allowed = new HashSet<>();
         for (OfflinePlayer player : getServer().getWhitelistedPlayers()) {
@@ -535,8 +545,38 @@ public final class Connec extends JavaPlugin implements Listener {
             allowed.add(player.getUniqueId());
         }
         boolean enforced = getServer().hasWhitelist();
+
+        // The whitelist setting changes the state of every player, so it also needs all players.
+        boolean everyone = lastAllowed == null || enforced != lastEnforced;
+        Set<UUID> active = new HashSet<>(pendingPlayers);
+        pendingPlayers.removeAll(active);
+        if (!everyone) active.addAll(changedPlayers(lastAllowed, allowed));
+        lastAllowed = allowed;
+        lastEnforced = enforced;
+        for (Player player : getServer().getOnlinePlayers()) {
+            active.add(player.getUniqueId());
+        }
+        if (!everyone && active.isEmpty()) return;
+
+        // Save the player files first. Then the files hold the newest values.
+        getServer().savePlayers();
         getServer().getScheduler().runTaskLaterAsynchronously(
-                this, () -> pushStats(dir, allowed, enforced), 40L);
+                this, () -> pushStats(dir, everyone ? null : active, allowed, enforced), 40L);
+    }
+
+    // The players that are in one of the two lists, but not in both.
+    static Set<UUID> changedPlayers(Set<UUID> before, Set<UUID> after) {
+        Set<UUID> changed = new HashSet<>(before);
+        changed.removeAll(after);
+        for (UUID uuid : after) {
+            if (!before.contains(uuid)) changed.add(uuid);
+        }
+        return changed;
+    }
+
+    // Only these players go out again at the next push.
+    private void retryLater(Map<String, PlayerCache> failed) {
+        failed.keySet().forEach(id -> pendingPlayers.add(UUID.fromString(id)));
     }
 
     private Path findStatsDir() {
@@ -645,13 +685,29 @@ public final class Connec extends JavaPlugin implements Listener {
         }
     }
 
-    private void pushStats(Path dir, Set<UUID> allowed, boolean enforced) {
+    // The files of all players, or only the files of the given players.
+    private List<Path> statsFiles(Path dir, Set<UUID> only) throws IOException {
+        if (only != null) {
+            return only.stream()
+                    .map(uuid -> dir.resolve(uuid + ".json"))
+                    .filter(Files::isRegularFile)
+                    .toList();
+        }
+        try (Stream<Path> files = Files.list(dir)) {
+            return files.toList();
+        }
+    }
+
+    // "only" is null for all players. A player without a change is not sent.
+    private void pushStats(Path dir, Set<UUID> only, Set<UUID> allowed, boolean enforced) {
+        // A crash of the server loses the AFK time of one push interval at most.
+        saveAfkTime();
         Path advDir = dir.resolveSibling("advancements");
         List<String> batch = new ArrayList<>();
         Map<String, PlayerCache> pending = new HashMap<>();
         long chars = 0;
-        try (Stream<Path> files = Files.list(dir)) {
-            for (Path file : files.toList()) {
+        try {
+            for (Path file : statsFiles(dir, only)) {
                 String fileName = file.getFileName().toString();
                 if (!fileName.endsWith(".json")) {
                     continue;
@@ -776,10 +832,13 @@ public final class Connec extends JavaPlugin implements Listener {
                             queueMissingSkins(res.body());
                         } else {
                             getLogger().warning("Stats push failed: HTTP " + res.statusCode());
+                            // Another try cannot help when the secret or the data is wrong.
+                            if (res.statusCode() == 429 || res.statusCode() >= 500) retryLater(sent);
                         }
                     })
                     .exceptionally(ex -> {
                         getLogger().warning("Push failed: " + ex.getMessage());
+                        retryLater(sent);
                         return null;
                     });
         } catch (Exception ex) {
